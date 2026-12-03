@@ -1,0 +1,22 @@
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Dependencies
+node_modules/
+
+# Local temp and logs
+*.log
+*.tmp
+*~
+*.swp
+tmp/
+.mcpb-cache/
+
+# Engine-written types
+.claude-plugin/types/
+
+# Personal Claude config never belongs here
+CLAUDE.md
+.claude/

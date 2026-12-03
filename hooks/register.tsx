@@ -1,0 +1,372 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, PluginOptions, Register } from 'claude-code'
+
+import type { Mode, Route, Toggles, Verify } from '../types'
+import {
+  APPROVE_PROMPT,
+  DIRECTIVE,
+  MODES,
+  VERIFY_PROMPT,
+  asMode,
+  classifierText,
+  destructiveReason,
+  heuristicMode,
+  isDowngrade,
+  isUserOrigin,
+  isVerifyCommand,
+  modelFor,
+  shortModel,
+} from './logic'
+
+const mode = atom({ plugin: 'autopilot', key: 'mode' } as const, 'SURGICAL' as Mode)
+const isEscalated = atom({ plugin: 'autopilot', key: 'isEscalated' } as const, false)
+const edited = atom({ plugin: 'autopilot', key: 'edited' } as const, [] as string[])
+const verify = atom({ plugin: 'autopilot', key: 'verify' } as const, 'none' as Verify)
+const autoVerifyCount = atom({ plugin: 'autopilot', key: 'autoVerifyCount' } as const, 0)
+const failStreak = atom({ plugin: 'autopilot', key: 'failStreak' } as const, 0)
+const ctxPct = atom({ plugin: 'autopilot', key: 'ctxPct' } as const, null as number | null)
+const cachePct = atom({ plugin: 'autopilot', key: 'cachePct' } as const, null as number | null)
+const routes = atom({ plugin: 'autopilot', key: 'routes' } as const, [] as Route[])
+const downgrade = atom({ plugin: 'autopilot', key: 'downgrade' } as const, null as string | null)
+const isInteractive = atom({ plugin: 'autopilot', key: 'isInteractive' } as const, true)
+const toggles = atom({ plugin: 'autopilot', key: 'toggles' } as const, {} as Toggles)
+
+const PANE = 'autopilot-details'
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])
+const GENERIC_AGENTS = new Set(['general-purpose', 'Explore', 'Plan'])
+const TOGGLE_KEYS = ['autoMode', 'planWriteLock', 'guardDestructiveBash', 'autoVerify', 'showReceiptFooter'] as const
+type ToggleKey = (typeof TOGGLE_KEYS)[number]
+
+const LOCK_MESSAGE =
+  'Plan Write Lock (autopilot): this is ARCHITECT mode. Finish the 4-part brief and wait for the user to approve ("looks good", "build it", or [Approve & Build]) before editing files.'
+
+function field(e: object, key: string): string | undefined {
+  const value = (e as Record<string, unknown>)[key]
+  return typeof value === 'string' ? value : undefined
+}
+
+/** A switch: the persisted toggle if the person flipped it, else userConfig. */
+async function flag($: EngineInterface, options: PluginOptions, key: ToggleKey): Promise<boolean> {
+  return (await read($, toggles))[key] ?? options[key] === true
+}
+
+async function setToggle($: EngineInterface, options: PluginOptions, key: ToggleKey) {
+  const next = { ...(await read($, toggles)), [key]: !(await flag($, options, key)) }
+  await update($, toggles, () => next)
+  await $.store.set('toggles', next)
+}
+
+async function setAuto($: EngineInterface, isOn: boolean) {
+  const next = { ...(await read($, toggles)), autoMode: isOn }
+  await update($, toggles, () => next)
+  await $.store.set('toggles', next)
+}
+
+/** Stage 2: one small-model label, bounded at 2.5 s; anything odd is SURGICAL. */
+async function classify($: EngineInterface, model: string, text: string): Promise<Mode> {
+  try {
+    const label = await Promise.race([
+      $.model.classify(classifierText(text), MODES, { model }),
+      $.clock.sleep(2500).then(() => undefined),
+    ])
+    return asMode(label) ?? 'SURGICAL'
+  } catch {
+    return 'SURGICAL'
+  }
+}
+
+async function seedToggles($: EngineInterface) {
+  const saved = await $.store.get('toggles')
+  await update($, toggles, () => (saved !== null && typeof saved === 'object' ? (saved as Toggles) : {}))
+}
+
+async function resetSession($: EngineInterface) {
+  await update($, mode, () => 'SURGICAL' as Mode)
+  await update($, isEscalated, () => false)
+  await update($, edited, () => [])
+  await update($, verify, () => 'none' as Verify)
+  await update($, autoVerifyCount, () => 0)
+  await update($, failStreak, () => 0)
+  await update($, ctxPct, () => null)
+  await update($, cachePct, () => null)
+  await update($, routes, () => [])
+  await update($, downgrade, () => null)
+}
+
+async function approve($: EngineInterface) {
+  await update($, mode, () => 'BUILD' as Mode)
+  await update($, autoVerifyCount, () => 0)
+  await $.prompt.submit({ text: APPROVE_PROMPT, asUser: true, consent: 'Pressed Approve & Build' })
+}
+
+async function escalate($: EngineInterface, model: string) {
+  await update($, isEscalated, () => true)
+  $.ui.toast(`Autopilot: next turns run on ${model}`)
+}
+
+async function openDetails($: EngineInterface) {
+  await $.ui.open({ id: PANE, title: 'Autopilot' })
+}
+
+export const register: Register = (on, options) => {
+  const str = (key: string) => String(options[key])
+  const num = (key: string) => Number(options[key])
+  const models = {
+    planModel: str('planModel'),
+    buildModel: str('buildModel'),
+    qaModel: str('qaModel'),
+    escalateModel: str('escalateModel'),
+  }
+
+  on('session.start', async ($, e, next) => {
+    await update($, isInteractive, () => e.isInteractive)
+    await seedToggles($)
+    await $.command.register({
+      name: 'pilot',
+      description: 'Autopilot: open details, or `pause` / `resume` routing',
+      argumentHint: '[pause|resume]',
+    })
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') {
+      await resetSession($)
+      await seedToggles($)
+    }
+    return next(e)
+  })
+
+  on('command.run', { command: 'pilot' }, async ($, e) => {
+    const arg = e.args.trim().toLowerCase()
+    if (arg === 'pause' || arg === 'resume') {
+      await setAuto($, arg === 'resume')
+      return { text: `Autopilot ${arg === 'resume' ? 'resumed' : 'paused'}.` }
+    }
+    await openDetails($)
+    return { text: 'Autopilot details opened.' }
+  })
+
+  // Router: classify each prompt the person sends; never touch e.text.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command !== undefined || e.isMeta || !isUserOrigin(e.origin.kind)) return next(e)
+    if (!(await flag($, options, 'autoMode'))) return next(e)
+
+    await update($, autoVerifyCount, () => 0)
+    await update($, edited, () => [])
+    await update($, verify, () => 'none' as Verify)
+
+    const current = await read($, mode)
+    const chosen =
+      heuristicMode(e.text, current) ?? (current === 'ARCHITECT' ? 'ARCHITECT' : await classify($, str('classifierModel'), e.text))
+    await update($, mode, () => chosen)
+    if (chosen !== 'DEBUG') await update($, isEscalated, () => false)
+
+    const directive = DIRECTIVE[chosen]
+    return directive === undefined ? next(e) : next({ ...e, context: [...(e.context ?? []), directive] })
+  })
+
+  // Model routing for the main loop, and the silent-downgrade watchdog.
+  on('turn.step', async function* ($, e, next) {
+    if (e.agentId !== undefined || !(await flag($, options, 'autoMode'))) return yield* next(e)
+
+    const current = await read($, mode)
+    const model = modelFor(current, await read($, isEscalated), models)
+    const result = yield* next(model === undefined ? e : { ...e, model })
+
+    const usage = result.usage
+    if (usage !== null) {
+      const asked = model ?? e.model
+      const route: Route = { mode: current, asked, actual: usage.model }
+      await update($, routes, list => [...list, route].slice(-5))
+      const total = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens
+      await update($, cachePct, () => (total > 0 ? Math.round((usage.cache_read_input_tokens / total) * 100) : null))
+
+      const badge = isDowngrade(asked, usage.model) ? `${shortModel(asked)}→${shortModel(usage.model)}` : null
+      if (badge !== null && badge !== (await read($, downgrade))) {
+        $.ui.toast(`Autopilot: silent model downgrade ${badge} (rate limit or context fallback)`)
+      }
+      await update($, downgrade, () => badge)
+    }
+    return result
+  })
+
+  // Keep generic subagents off the plan model unless the call named one.
+  on('agent.spawn', ($, e, next) =>
+    options.routeSubagents === true && e.model === undefined && GENERIC_AGENTS.has(e.subagentType)
+      ? next({ ...e, model: str('subagentModel') })
+      : next(e),
+  )
+
+  // Plan Write Lock, edit tracking and verification tracking.
+  on('tool.call', async ($, e, next) => {
+    const tool = String(e.tool)
+
+    if (WRITE_TOOLS.has(tool)) {
+      const isLocked =
+        (await flag($, options, 'autoMode')) && (await flag($, options, 'planWriteLock')) && (await read($, mode)) === 'ARCHITECT'
+      if (isLocked) return { deny: LOCK_MESSAGE }
+
+      const ran = await next(e)
+      const path = field(e, 'file_path') ?? field(e, 'notebook_path')
+      if (ran.deny === undefined && ran.isError !== true && path !== undefined) {
+        await update($, edited, list => (list.includes(path) ? list : [...list, path]))
+        await update($, verify, () => 'none' as Verify)
+      }
+      return ran
+    }
+
+    if (SHELL_TOOLS.has(tool)) {
+      const ran = await next(e)
+      const command = field(e, 'command')
+      if (ran.deny === undefined && command !== undefined && isVerifyCommand(command)) {
+        const hasPassed = ran.isError !== true
+        await update($, verify, () => (hasPassed ? 'pass' : 'fail') as Verify)
+        if (hasPassed) await update($, isEscalated, () => false)
+      }
+      return ran
+    }
+
+    return next(e)
+  }).catch(($, e, next) =>
+    next.called || !WRITE_TOOLS.has(String(e.tool)) ? next(e) : { deny: 'autopilot: its write guard failed.' },
+  )
+
+  // Destructive shell gate: a person confirms; any failure refuses.
+  on('tool.check', async ($, e, next) => {
+    if (!SHELL_TOOLS.has(e.tool) || !(await flag($, options, 'guardDestructiveBash'))) return next(e)
+    const reason = destructiveReason((e.input as { command?: unknown } | null)?.command)
+    const verdict = await next(e)
+    return reason !== undefined && verdict.decision !== 'deny'
+      ? { decision: 'ask' as const, reason: `autopilot: ${reason}. This is irreversible; confirm to run it.` }
+      : verdict
+  }).catch(() => ({
+    decision: 'deny' as const,
+    reason: 'autopilot: the destructive-command guard failed, so the command is refused.',
+  }))
+
+  // Receipt, warnings and the bounded verification loop.
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId !== undefined || e.isAborted) return next(e)
+    const result = await next(e)
+
+    const current = await read($, mode)
+    const files = await read($, edited)
+    const state = await read($, verify)
+
+    const streak = state === 'fail' ? (await read($, failStreak)) + 1 : state === 'pass' ? 0 : await read($, failStreak)
+    await update($, failStreak, () => streak)
+    if (state === 'fail') await update($, verify, () => 'none' as Verify)
+
+    let pct: number | null = null
+    try {
+      pct = (await $.session.usage()).context.percent ?? null
+    } catch {
+      pct = null
+    }
+    await update($, ctxPct, () => pct)
+
+    const lines: string[] = []
+    if (await flag($, options, 'showReceiptFooter')) {
+      const last = (await read($, routes)).at(-1)
+      const cache = await read($, cachePct)
+      const mark = state === 'pass' ? '✓' : state === 'fail' ? '✗' : files.length > 0 ? 'pending' : '-'
+      lines.push(
+        `⚡ ${current} · ${last === undefined ? '-' : shortModel(last.actual)} · ${Math.round(e.durationMs / 1000)}s · cache ${cache ?? '-'}% · ${files.length} files · verify ${mark}`,
+      )
+    }
+    if (pct !== null && pct > num('compactWarnPct')) {
+      lines.push(`⚠ Context ${pct}% used: run /compact or start a fresh session.`)
+    }
+    if (streak >= num('maxRetryWarning')) {
+      lines.push(
+        `⚠ ${streak} failed fix attempts in a row: start a fresh session (CLAUDE.md carries over) or press [Escalate Opus].`,
+      )
+    }
+
+    const count = await read($, autoVerifyCount)
+    const max = num('maxAutoVerifyLoops')
+    const needsVerify =
+      (current === 'BUILD' || current === 'DEBUG') && files.length > 0 && state !== 'pass' && count < max
+    if (
+      needsVerify &&
+      (await flag($, options, 'autoMode')) &&
+      (await flag($, options, 'autoVerify')) &&
+      (await read($, isInteractive))
+    ) {
+      await update($, autoVerifyCount, () => count + 1)
+      void $.prompt.submit({ text: VERIFY_PROMPT })
+      lines.push(`↻ auto-verify ${count + 1}/${max} queued`)
+    }
+
+    return lines.length === 0 ? result : { ...result, text: lines.join('\n') }
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey || e.surface === 'mobile') return next(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
+
+    const isOn = await flag($, options, 'autoMode')
+    const current = await read($, mode)
+    const last = (await read($, routes)).at(-1)
+    const state = await read($, verify)
+    const pct = await read($, ctxPct)
+    const badge = await read($, downgrade)
+    const canEscalate = !(await read($, isEscalated)) && (current === 'DEBUG' || (await read($, failStreak)) >= 1)
+    const model = last === undefined ? (modelFor(current, false, models) ?? 'session') : shortModel(last.actual)
+    const mark = state === 'pass' ? '✓' : state === 'fail' ? '✗' : 'pending'
+
+    return (
+      <Box flexDirection="row">
+        <Text color={isOn ? 'claude' : 'inactive'} bold>
+          {isOn ? '⚡ AUTO' : '⏸ PAUSED'}
+        </Text>
+        <Text dimColor> | </Text>
+        <Text>
+          [{current} · {model}]
+        </Text>
+        {badge !== null && <Text color="warning"> ↓ {badge}</Text>}
+        <Text dimColor> | </Text>
+        <Text color={state === 'fail' ? 'error' : state === 'pass' ? 'success' : undefined}>Verify: {mark}</Text>
+        <Text dimColor> | </Text>
+        <Text color={pct !== null && pct > num('compactWarnPct') ? 'warning' : undefined}>Ctx: {pct ?? '--'}% </Text>
+        {current === 'ARCHITECT' && (
+          <Button key="approve" label="Approve & Build" variant="primary" onPress={() => approve($)} />
+        )}
+        {canEscalate && <Button key="escalate" label="Escalate Opus" onPress={() => escalate($, models.escalateModel)} />}
+        <Button key="auto" label={`Auto: ${isOn ? 'ON' : 'OFF'}`} onPress={() => setToggle($, options, 'autoMode')} />
+        <Button key="details" label="Details" onPress={() => openDetails($)} />
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const current = await read($, mode)
+    const list = await read($, routes)
+    const files = await read($, edited)
+    const cache = await read($, cachePct)
+    const values = await Promise.all(TOGGLE_KEYS.map(key => flag($, options, key)))
+
+    return (
+      <Box flexDirection="column">
+        <Text bold>Mode: {current}</Text>
+        <Text>Verify: {await read($, verify)} · failed streak {await read($, failStreak)}</Text>
+        <Text>Cache hit: {cache ?? '-'}% (estimate from the last request)</Text>
+        <Text>Files edited: {files.length === 0 ? 'none' : files.join(', ')}</Text>
+        <Text bold>Recent routes</Text>
+        {list.length === 0 && <Text dimColor>No model requests yet.</Text>}
+        {list.map(route => (
+          <Text color={isDowngrade(route.asked, route.actual) ? 'warning' : undefined}>
+            {route.mode}: asked {route.asked}, got {route.actual}
+          </Text>
+        ))}
+        <Text bold>Guardrails</Text>
+        {TOGGLE_KEYS.map((key, i) => (
+          <Button key={`toggle-${key}`} label={`${key}: ${values[i] ? 'ON' : 'OFF'}`} onPress={() => setToggle($, options, key)} />
+        ))}
+      </Box>
+    )
+  })
+}

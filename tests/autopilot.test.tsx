@@ -1,0 +1,264 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
+import type { On, PromptSubmitInput } from 'claude-code'
+
+import { DIRECTIVE, VERIFY_PROMPT } from '../hooks/logic'
+
+const PLUGIN = 'autopilot'
+
+/** The engine beneath the plugin: every call it makes is answered here. */
+function world(on: On, opts: { label?: string; ctx?: number; failBash?: () => boolean } = {}) {
+  const submitted: PromptSubmitInput[] = []
+  const asked: string[] = []
+  let onSubmit: (text: string) => void = () => {}
+  const nextSubmit = () => new Promise<string>(resolve => (onSubmit = resolve))
+
+  mock.store(on)
+  mock.clock(on) // holds the classifier's timeout, so the classifier answers first
+  on('model.classify', () => ({ value: opts.label ?? 'SURGICAL' }))
+  on('prompt.submit', (_$, e) => {
+    submitted.push(e)
+    onSubmit(e.text)
+    return { text: e.text }
+  })
+  on('turn.step', async function* (_$, e) {
+    asked.push(e.model)
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: '',
+      toolUses: [],
+      stopReason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 90, cache_creation_input_tokens: 0, model: e.model },
+    }
+  })
+  on('tool.call', (_$, e) =>
+    String(e.tool) === 'Bash' && opts.failBash?.() === true
+      ? { isError: true as const, result: 'exit 1', text: 'exit 1' }
+      : { result: {} },
+  )
+  on('tool.check', () => ({ decision: 'allow' as const }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('session.usage', () => ({
+    value: { startedAt: 0, context: { window: 200000, tokens: 2000 * (opts.ctx ?? 10), percent: opts.ctx ?? 10 }, rateLimits: [] },
+  }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  return { submitted, asked, nextSubmit }
+}
+
+const say = ($: Engine, text: string) => $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+
+async function step($: Engine, agentId?: string) {
+  const stream = $.turn.step({ turnId: 't', index: 0, model: 'default', messageCount: 1, ...(agentId === undefined ? {} : { agentId }) })
+  for await (const _chunk of stream) {
+    // drain
+  }
+  return stream.result
+}
+
+const complete = ($: Engine, isAborted = false) =>
+  $.turn.complete({ answer: 'done', durationMs: 3000, isAborted, turnId: 't', reason: isAborted ? 'aborted' : 'answer' })
+
+const write = ($: Engine) => $.tool.call({ tool: 'Write', file_path: 'C:/p/a.ts', content: 'x' })
+const edit = ($: Engine) => $.tool.call({ tool: 'Edit', file_path: 'C:/p/a.ts', old_string: 'a', new_string: 'b' })
+const bash = ($: Engine, command: string) => $.tool.call({ tool: 'Bash', command })
+const check = ($: Engine, command: unknown) => $.tool.check({ tool: 'Bash', input: { command } })
+
+test('FAST_QA passes the prompt through byte-identical, routes to qaModel, no write lock', async ($, on) => {
+  const w = world(on)
+  const text = 'What does the useMemo hook do?'
+  await say($, text)
+
+  expect(w.submitted[0]?.text).toBe(text)
+  expect(w.submitted[0]?.context).toBeUndefined()
+  await step($)
+  expect(w.asked).toEqual(['sonnet'])
+  expect((await write($)).deny).toBeUndefined()
+})
+
+test('ARCHITECT routes to planModel, adds its directive after the prompt, and locks Write/Edit', async ($, on) => {
+  const w = world(on, { label: 'ARCHITECT' })
+  const text = 'Build me a full-stack todo app with auth and sync'
+  await say($, text)
+
+  expect(w.submitted[0]?.text).toBe(text)
+  expect(w.submitted[0]?.context?.at(-1)).toBe(DIRECTIVE.ARCHITECT)
+  await step($)
+  expect(w.asked).toEqual(['opus'])
+  expect((await write($)).deny).toMatch(/Plan Write Lock/)
+  expect((await edit($)).deny).toMatch(/Plan Write Lock/)
+})
+
+test('a natural approval in ARCHITECT switches to BUILD, unlocks edits and routes to buildModel', async ($, on) => {
+  const w = world(on, { label: 'ARCHITECT' })
+  await say($, 'Design a plugin system for the editor')
+  await say($, 'looks good, go ahead and build it')
+
+  expect(w.submitted[1]?.context).toBeUndefined()
+  expect((await write($)).deny).toBeUndefined()
+  await step($)
+  expect(w.asked).toEqual(['sonnet'])
+})
+
+test('SURGICAL skips ARCHITECT and routes to buildModel', async ($, on) => {
+  const w = world(on, { label: 'SURGICAL' })
+  await say($, 'Rename the variable foo to bar in utils.ts')
+
+  expect(w.submitted[0]?.context?.at(-1)).toBe(DIRECTIVE.SURGICAL)
+  expect((await edit($)).deny).toBeUndefined()
+  await step($)
+  expect(w.asked).toEqual(['sonnet'])
+})
+
+test('turn.step leaves subagent requests alone', async ($, on) => {
+  const w = world(on, { label: 'ARCHITECT' })
+  await say($, 'Plan a new billing module')
+  await step($, 'agent-1')
+  expect(w.asked).toEqual(['default'])
+})
+
+test('turn.step respects autoMode: false', { options: { autoMode: false } }, async ($, on) => {
+  const w = world(on, { label: 'ARCHITECT' })
+  await say($, 'Plan a new billing module')
+  await step($)
+  expect(w.asked).toEqual(['default'])
+  expect(w.submitted[0]?.context).toBeUndefined()
+})
+
+test('the destructive shell gate asks, allows safe commands, and fails closed', async ($, on) => {
+  world(on)
+  expect((await check($, 'rm -rf /tmp/foo')).decision).toBe('ask')
+  expect((await check($, 'git push --force origin main')).decision).toBe('ask')
+  expect((await check($, 'git reset --hard HEAD~1')).decision).toBe('ask')
+  expect((await check($, 'npm test')).decision).toBe('allow')
+  expect((await check($, 'git status')).decision).toBe('allow')
+  // A command the matcher cannot read makes it throw: refused, not allowed.
+  expect((await check($, 42)).decision).toBe('deny')
+})
+
+test('turn.complete queues a bounded verification after unverified edits', async ($, on) => {
+  const w = world(on, { label: 'BUILD' })
+  await say($, 'Implement the parser from the agreed plan')
+  await edit($)
+
+  const first = w.nextSubmit()
+  expect((await complete($)).text).toContain('auto-verify 1/2 queued')
+  expect(await first).toBe(VERIFY_PROMPT)
+  expect((await complete($)).text).toContain('auto-verify 2/2 queued')
+  expect((await complete($)).text).not.toContain('auto-verify')
+})
+
+test('turn.complete does nothing when the turn was aborted', async ($, on) => {
+  const w = world(on, { label: 'BUILD' })
+  await say($, 'Implement the parser from the agreed plan')
+  await edit($)
+
+  expect((await complete($, true)).text).toBe('done')
+  expect(w.submitted).toHaveLength(1)
+  // The aborted turn used none of the budget.
+  expect((await complete($)).text).toContain('auto-verify 1/2 queued')
+})
+
+test('a passing check stops auto-verify', async ($, on) => {
+  const w = world(on, { label: 'BUILD' })
+  await say($, 'Implement the parser from the agreed plan')
+  await edit($)
+  await bash($, 'npm test')
+  const result = await complete($)
+  expect(result.text).not.toContain('auto-verify')
+  expect(result.text).toContain('verify ✓')
+  expect(w.submitted).toHaveLength(1)
+})
+
+test('two failed turns in a row warn, and a pass resets the streak', async ($, on) => {
+  let isFailing = true
+  world(on, { failBash: () => isFailing })
+  await say($, 'TypeError: Cannot read properties of undefined (reading "id")')
+
+  await bash($, 'npm test')
+  expect((await complete($)).text).not.toContain('failed fix attempts')
+  await bash($, 'npm test')
+  expect((await complete($)).text).toContain('2 failed fix attempts in a row')
+
+  isFailing = false
+  await bash($, 'npm test')
+  expect((await complete($)).text).not.toContain('failed fix attempts')
+})
+
+test('context above compactWarnPct warns', async ($, on) => {
+  world(on, { ctx: 75 })
+  await say($, 'What is a closure?')
+  expect((await complete($)).text).toContain('Context 75% used')
+})
+
+test('context under compactWarnPct does not warn', async ($, on) => {
+  world(on, { ctx: 50 })
+  await say($, 'What is a closure?')
+  expect((await complete($)).text).not.toContain('Context')
+})
+
+const BAND = {
+  plugin: PLUGIN,
+  component: 'AbovePrompt',
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 10,
+    bodyColumns: 120,
+    scroll: { offset: 0, bodyRows: 10 },
+    view: {},
+  },
+} as const
+
+const PANE = {
+  plugin: PLUGIN,
+  component: 'Pane',
+  requestId: 'autopilot-details',
+  props: {
+    title: 'Autopilot',
+    isFocused: false,
+    bodyColumns: 60,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 20 },
+    view: {},
+  },
+} as const
+
+test('the band and the Details pane draw on terminal and desktop', async ($, on) => {
+  world(on, { label: 'ARCHITECT' })
+  await say($, 'Design the sync protocol for offline edits')
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const band = await $.ui.mount({ ...BAND, surface })
+    expect((await band.find({ type: 'Text', text: /AUTO/ }))?.text).toContain('⚡ AUTO')
+    expect((await band.find({ type: 'Text', text: /ARCHITECT/ }))?.text).toContain('ARCHITECT · opus')
+    expect(await band.find({ key: 'approve' })).toBeDefined()
+    expect(await band.find({ key: 'details' })).toBeDefined()
+    await band.unmount()
+
+    const pane = await $.ui.mount({ ...PANE, surface })
+    expect((await pane.find({ type: 'Text', text: /Mode:/ }))?.text).toBe('Mode: ARCHITECT')
+    expect(await pane.find({ key: 'toggle-planWriteLock' })).toBeDefined()
+    await pane.unmount()
+  }
+})
+
+test('Approve & Build unlocks edits and submits the go-ahead', async ($, on) => {
+  const w = world(on, { label: 'ARCHITECT' })
+  await say($, 'Design the sync protocol for offline edits')
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await $.ui.press({ plugin: PLUGIN, key: 'approve' })
+  await band.unmount()
+
+  expect(w.submitted.at(-1)?.text).toBe('Approved. Build it.')
+  expect((await write($)).deny).toBeUndefined()
+})
+
+test('the band stays out of a surface without one', async ($, on) => {
+  world(on)
+  const band = await $.ui.mount({ ...BAND, surface: 'mobile' })
+  expect(await band.find({ type: 'Text', text: /AUTO/ })).toBeUndefined()
+  await band.unmount()
+})

@@ -1,0 +1,103 @@
+{
+  "name": "autopilot",
+  "version": "0.1.0",
+  "description": "Zero-command workflow: classifies every prompt, routes Opus/Sonnet, locks edits until a plan is approved, gates destructive shell commands, and auto-verifies edits.",
+  "author": {
+    "name": "spleened"
+  },
+  "homepage": "https://github.com/whft/claude-autopilot",
+  "repository": "https://github.com/whft/claude-autopilot",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "autoMode": {
+      "type": "boolean",
+      "title": "Auto model routing",
+      "description": "Route the main conversation's model by mode",
+      "default": true
+    },
+    "planModel": {
+      "type": "string",
+      "title": "Plan model",
+      "description": "Model for ARCHITECT turns",
+      "default": "opus"
+    },
+    "buildModel": {
+      "type": "string",
+      "title": "Build model",
+      "description": "Model for BUILD, SURGICAL and DEBUG turns",
+      "default": "sonnet"
+    },
+    "qaModel": {
+      "type": "string",
+      "title": "Q&A model",
+      "description": "Model for FAST_QA turns",
+      "default": "sonnet"
+    },
+    "escalateModel": {
+      "type": "string",
+      "title": "Escalation model",
+      "description": "Model after [Escalate Opus]",
+      "default": "opus"
+    },
+    "classifierModel": {
+      "type": "string",
+      "title": "Classifier model",
+      "description": "Model for classifying ambiguous prompts",
+      "default": "haiku"
+    },
+    "subagentModel": {
+      "type": "string",
+      "title": "Subagent model",
+      "description": "Model for generic research/explore subagents",
+      "default": "sonnet"
+    },
+    "routeSubagents": {
+      "type": "boolean",
+      "title": "Route subagents",
+      "description": "Put generic subagents that name no model on the subagent model",
+      "default": true
+    },
+    "planWriteLock": {
+      "type": "boolean",
+      "title": "Plan write lock",
+      "description": "Block file edits in ARCHITECT mode until approval",
+      "default": true
+    },
+    "guardDestructiveBash": {
+      "type": "boolean",
+      "title": "Guard destructive shell",
+      "description": "Ask before rm -rf, force push, reset --hard, git clean -f, DROP TABLE",
+      "default": true
+    },
+    "autoVerify": {
+      "type": "boolean",
+      "title": "Auto verify",
+      "description": "Queue a verification follow-up after unverified edits",
+      "default": true
+    },
+    "maxAutoVerifyLoops": {
+      "type": "number",
+      "title": "Max auto-verify loops",
+      "description": "Follow-ups per user prompt",
+      "default": 2
+    },
+    "maxRetryWarning": {
+      "type": "number",
+      "title": "Retry warning",
+      "description": "Consecutive failed turns before suggesting a fresh session",
+      "default": 2
+    },
+    "compactWarnPct": {
+      "type": "number",
+      "title": "Context warning %",
+      "description": "Warn above this share of the context window",
+      "default": 70
+    },
+    "showReceiptFooter": {
+      "type": "boolean",
+      "title": "Receipt footer",
+      "description": "One-line receipt under each answer",
+      "default": true
+    }
+  }
+}

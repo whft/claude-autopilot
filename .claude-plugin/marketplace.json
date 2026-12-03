@@ -1,0 +1,16 @@
+{
+  "name": "spleened",
+  "description": "Marketplace for the autopilot workflow mod.",
+  "owner": {
+    "name": "spleened"
+  },
+  "plugins": [
+    {
+      "name": "autopilot",
+      "source": "./",
+      "description": "Zero-command workflow routing, plan lock, shell gate and auto-verify.",
+      "homepage": "https://github.com/whft/claude-autopilot",
+      "repository": "https://github.com/whft/claude-autopilot"
+    }
+  ]
+}
