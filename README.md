@@ -8,7 +8,7 @@ A Claude Code mod that runs your workflow from plain-English prompts, with no sl
 - **Destructive shell gate**: `rm -rf`, force push, `reset --hard`, `git clean -f`, `DROP TABLE` and deletes outside the project ask you first; if the check itself fails, the command is refused.
 - **Auto-verify**: after unverified edits in BUILD/DEBUG, it queues at most `maxAutoVerifyLoops` follow-ups that run the checks.
 - **Warnings**: context above `compactWarnPct`, and a fresh-session hint if failures continue even on the escalation model.
-- **UI**: one quiet line above the prompt (`◆ Build · sonnet   ✓ verified   ctx 42%`) with buttons only when there is something to do, a Details pane behind `⋯`, and a one-line receipt only on turns that edited files or ran a check. Plan mode holds until you approve, paste an error, or say "never mind" / "new task".
+- **UI**: one quiet line above the prompt (`Build  sonnet   ✓ Verified`) colored by mode from your theme, with buttons only when there is something to do. `Details` opens a pane with a plain status sentence, edited files, grouped model requests, and each setting as a row with an On/Off button. A one-line receipt (`✓ Verified. Edited 2 files in 12s on sonnet.`) appears only on turns that edited files or ran a check. Plan mode holds until you approve, paste an error, or say "never mind" / "new task".
 - `/pilot` opens Details; `/pilot pause` and `/pilot resume` toggle routing.
 - Bundled on-demand skills: `prune-setup`, `maintenance-routines`.
 

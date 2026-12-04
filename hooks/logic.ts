@@ -1,4 +1,6 @@
-import type { Mode } from '../types'
+import type { Color } from 'claude-code'
+
+import type { Mode, Route, Verify } from '../types'
 
 export const MODES: readonly Mode[] = ['FAST_QA', 'SURGICAL', 'ARCHITECT', 'BUILD', 'DEBUG', 'CREATIVE']
 
@@ -67,6 +69,42 @@ export const TOGGLE_LABEL: Record<string, string> = {
   guardDestructiveBash: 'Shell guard',
   autoVerify: 'Auto-verify',
   showReceiptFooter: 'Receipt',
+}
+
+/** Theme keys, so the band follows the person's theme instead of a fixed accent. */
+export const MODE_COLOR: Record<Mode, Color> = {
+  FAST_QA: 'subtle',
+  SURGICAL: 'autoAccept',
+  ARCHITECT: 'planMode',
+  BUILD: 'autoAccept',
+  DEBUG: 'warning',
+  CREATIVE: 'suggestion',
+}
+
+export const TOGGLE_HELP: Record<string, string> = {
+  autoMode: 'Pick the mode and model for each prompt',
+  planWriteLock: 'Block file edits until you approve a plan',
+  guardDestructiveBash: 'Ask before rm -rf, force push and other irreversible commands',
+  autoVerify: 'Run checks after edits that nothing has verified',
+  showReceiptFooter: 'Add a summary line after turns that edit files',
+}
+
+/** The line under an answer: outcome first, then what it cost. */
+export function receiptLine(a: { verify: Verify; files: number; seconds: number; model: string | undefined }): string {
+  const head = a.verify === 'pass' ? '✓ Verified.' : a.verify === 'fail' ? '✗ Check failed.' : '● Not verified.'
+  const work = a.files > 0 ? `Edited ${a.files} file${a.files === 1 ? '' : 's'} in ${a.seconds}s` : `Ran in ${a.seconds}s`
+  return `${head} ${work}${a.model === undefined ? '' : ` on ${a.model}`}.`
+}
+
+/** Consecutive identical requests collapse to one row with a count. */
+export function groupRoutes(list: readonly Route[]): { route: Route; count: number }[] {
+  const out: { route: Route; count: number }[] = []
+  for (const route of list) {
+    const last = out.at(-1)
+    if (last && last.route.mode === route.mode && last.route.asked === route.asked && last.route.actual === route.actual) last.count++
+    else out.push({ route, count: 1 })
+  }
+  return out
 }
 
 export const baseName = (path: string): string => path.split(/[\\/]/).pop() ?? path

@@ -143,9 +143,9 @@ test('turn.complete queues a bounded verification after unverified edits', async
   await edit($)
 
   const first = w.nextSubmit()
-  expect((await complete($)).text).toContain('auto-verify 1/2 queued')
+  expect((await complete($)).text).toContain('auto-verify 1 of 2')
   expect(await first).toBe(VERIFY_PROMPT)
-  expect((await complete($)).text).toContain('auto-verify 2/2 queued')
+  expect((await complete($)).text).toContain('auto-verify 2 of 2')
   expect((await complete($)).text).not.toContain('auto-verify')
 })
 
@@ -157,7 +157,7 @@ test('turn.complete does nothing when the turn was aborted', async ($, on) => {
   expect((await complete($, true)).text).toBe('done')
   expect(w.submitted).toHaveLength(1)
   // The aborted turn used none of the budget.
-  expect((await complete($)).text).toContain('auto-verify 1/2 queued')
+  expect((await complete($)).text).toContain('auto-verify 1 of 2')
 })
 
 test('a passing check stops auto-verify', async ($, on) => {
@@ -167,7 +167,7 @@ test('a passing check stops auto-verify', async ($, on) => {
   await bash($, 'npm test')
   const result = await complete($)
   expect(result.text).not.toContain('auto-verify')
-  expect(result.text).toContain('✓ verified')
+  expect(result.text).toContain('✓ Verified')
   expect(w.submitted).toHaveLength(1)
 })
 
@@ -188,7 +188,7 @@ test('two failed turns in a row warn, and a pass resets the streak', async ($, o
   await bash($, 'npm test')
   const text = (await complete($)).text
   expect(text).not.toContain('failed checks')
-  expect(text).toContain('✓ verified')
+  expect(text).toContain('✓ Verified')
   await step($)
   expect(w.asked.at(-1)).toBe('sonnet')
 })
@@ -196,7 +196,7 @@ test('two failed turns in a row warn, and a pass resets the streak', async ($, o
 test('context above compactWarnPct warns', async ($, on) => {
   world(on, { ctx: 75 })
   await say($, 'What is a closure?')
-  expect((await complete($)).text).toContain('Context 75% used')
+  expect((await complete($)).text).toContain('Context is 75% full')
 })
 
 test('context under compactWarnPct does not warn', async ($, on) => {
@@ -239,8 +239,8 @@ test('the band and the Details pane draw on terminal and desktop', async ($, on)
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const band = await $.ui.mount({ ...BAND, surface })
-    expect((await band.find({ type: 'Text', text: /◆/ }))?.text).toContain('◆ Plan')
-    expect((await band.find({ type: 'Text', text: /opus/ }))?.text).toContain('· opus')
+    expect((await band.find({ type: 'Text', text: /^Plan$/ }))?.text).toBe('Plan')
+    expect((await band.find({ type: 'Text', text: /^opus$/ }))?.text).toBe('opus')
     expect(await band.find({ key: 'approve' })).toBeDefined()
     expect(await band.find({ key: 'details' })).toBeDefined()
     await band.unmount()
@@ -266,7 +266,7 @@ test('Approve & Build unlocks edits and submits the go-ahead', async ($, on) => 
 test('the band stays out of a surface without one', async ($, on) => {
   world(on)
   const band = await $.ui.mount({ ...BAND, surface: 'mobile' })
-  expect(await band.find({ type: 'Text', text: /◆/ })).toBeUndefined()
+  expect(await band.find({ type: 'Text', text: /^Build$|^Plan$|^Edit$/ })).toBeUndefined()
   await band.unmount()
 })
 
@@ -288,8 +288,8 @@ test('the band shows the model the next turn will use, not the last one', async 
   await say($, 'looks good, go ahead and build it')
 
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect((await band.find({ type: 'Text', text: /◆/ }))?.text).toContain('◆ Build')
-  expect((await band.find({ type: 'Text', text: /sonnet/ }))?.text).toContain('· sonnet')
+  expect((await band.find({ type: 'Text', text: /^Build$/ }))?.text).toBe('Build')
+  expect((await band.find({ type: 'Text', text: /^sonnet$/ }))?.text).toBe('sonnet')
   expect(await band.find({ key: 'approve' })).toBeUndefined()
   await band.unmount()
 })
@@ -322,7 +322,9 @@ test('the Details pane shows plain labels and file names, no keys or paths', asy
 
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await pane.find({ type: 'Text', text: /a.ts/ }))?.text).toBe('a.ts')
-  expect((await pane.find({ key: 'toggle-planWriteLock' }))?.text).toBe('Plan lock: ON')
+  expect((await pane.find({ key: 'toggle-planWriteLock' }))?.text).toBe('On')
+  expect((await pane.find({ type: 'Text', text: /^Plan lock$/ }))?.text).toBe('Plan lock')
+  expect(await pane.find({ type: 'Text', text: /Block file edits/ })).toBeDefined()
   expect(await pane.findAll({ text: /C:|planWriteLock|autoMode/ })).toHaveLength(0)
   await pane.unmount()
 })
@@ -330,7 +332,22 @@ test('the Details pane shows plain labels and file names, no keys or paths', asy
 test('a paused band offers Resume', { options: { autoMode: false } }, async ($, on) => {
   world(on)
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect((await band.find({ type: 'Text', text: /paused/ }))?.text).toContain('Autopilot paused')
+  expect((await band.find({ type: 'Text', text: /paused/ }))?.text).toContain('Autopilot is paused')
   expect(await band.find({ key: 'resume' })).toBeDefined()
   await band.unmount()
+})
+
+test('the receipt is a plain sentence and identical model requests collapse', async ($, on) => {
+  world(on, { label: 'BUILD' })
+  await say($, 'Implement the parser from the agreed plan')
+  await edit($)
+  await step($)
+  await step($)
+  await step($)
+  await bash($, 'npm test')
+  expect((await complete($)).text).toMatch(/^✓ Verified\. Edited 1 file in \d+s on sonnet\.$/)
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /×3/ }))?.text).toContain('Build on sonnet ×3')
+  await pane.unmount()
 })

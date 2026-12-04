@@ -1,6 +1,6 @@
 {
   "name": "autopilot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-command workflow: classifies every prompt, routes Opus/Sonnet, locks edits until a plan is approved, gates destructive shell commands, and auto-verifies edits.",
   "author": {
     "name": "spleened"

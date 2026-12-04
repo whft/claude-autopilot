@@ -6,18 +6,22 @@ import {
   APPROVE_PROMPT,
   DIRECTIVE,
   MODES,
+  MODE_COLOR,
   MODE_LABEL,
+  TOGGLE_HELP,
   TOGGLE_LABEL,
   baseName,
   VERIFY_PROMPT,
   asMode,
   classifierText,
   destructiveReason,
+  groupRoutes,
   heuristicMode,
   isDowngrade,
   isUserOrigin,
   isVerifyCommand,
   modelFor,
+  receiptLine,
   shortModel,
 } from './logic'
 
@@ -276,23 +280,17 @@ export const register: Register = (on, options) => {
     // A receipt only when the turn did work worth a receipt: Q&A stays silent.
     if ((files.length > 0 || state !== 'none') && (await flag($, options, 'showReceiptFooter'))) {
       const last = (await read($, routes)).at(-1)
-      const cache = await read($, cachePct)
-      const status = state === 'pass' ? '✓ verified' : state === 'fail' ? '✗ check failed' : '● unverified'
       lines.push(
-        [
-          MODE_LABEL[current],
-          last === undefined ? undefined : shortModel(last.actual),
-          `${Math.round(e.durationMs / 1000)}s`,
-          cache === null ? undefined : `cache ${cache}%`,
-          `${files.length} file${files.length === 1 ? '' : 's'}`,
-          status,
-        ]
-          .filter(part => part !== undefined)
-          .join(' · '),
+        receiptLine({
+          verify: state,
+          files: files.length,
+          seconds: Math.round(e.durationMs / 1000),
+          model: last === undefined ? undefined : shortModel(last.actual),
+        }),
       )
     }
     if (pct !== null && pct > num('compactWarnPct')) {
-      lines.push(`⚠ Context ${pct}% used: run /compact or start a fresh session.`)
+      lines.push(`⚠ Context is ${pct}% full. Run /compact or start a fresh session.`)
     }
     if (streak >= num('maxRetryWarning')) {
       if (await read($, isEscalated)) {
@@ -316,7 +314,7 @@ export const register: Register = (on, options) => {
     ) {
       await update($, autoVerifyCount, () => count + 1)
       void $.prompt.submit({ text: VERIFY_PROMPT })
-      lines.push(`↻ auto-verify ${count + 1}/${max} queued`)
+      lines.push(`↻ Running checks (auto-verify ${count + 1} of ${max}).`)
     }
 
     return lines.length === 0 ? result : { ...result, text: lines.join('\n') }
@@ -328,10 +326,13 @@ export const register: Register = (on, options) => {
 
     if (!(await flag($, options, 'autoMode'))) {
       return (
-        <Box flexDirection="row">
-          <Text color="inactive">◇ Autopilot paused  </Text>
-          <Button key="resume" label="Resume" onPress={() => setToggle($, options, 'autoMode')} />
-          <Button key="details" plain label=" ⋯" onPress={() => openDetails($)} />
+        <Box flexDirection="row" gap={2}>
+          <Text color="inactive">Autopilot is paused</Text>
+          <Box flexGrow={1} />
+          <Box flexDirection="row" gap={1}>
+            <Button key="resume" label="Resume" onPress={() => setToggle($, options, 'autoMode')} />
+            <Button key="details" plain label="Details" onPress={() => openDetails($)} />
+          </Box>
         </Box>
       )
     }
@@ -345,24 +346,28 @@ export const register: Register = (on, options) => {
     const last = (await read($, routes)).at(-1)
     // The model the next turn will use, not the one the last turn happened to get.
     const model = shortModel(modelFor(current, isEsc, models) ?? last?.actual ?? 'session')
-    const status = state === 'pass' ? '✓ verified' : state === 'fail' ? '✗ check failed' : files.length > 0 ? '● unverified' : undefined
+    const status = state === 'pass' ? '✓ Verified' : state === 'fail' ? '✗ Check failed' : files.length > 0 ? '● Not verified' : undefined
     const statusColor = state === 'pass' ? 'success' : state === 'fail' ? 'error' : 'warning'
     const isHot = pct !== null && pct > num('compactWarnPct')
     const canEscalate = !isEsc && (current === 'DEBUG' || (await read($, failStreak)) >= 1)
 
     return (
-      <Box flexDirection="row">
-        <Text color="claude" bold>
-          ◆ {MODE_LABEL[current]}
-        </Text>
-        <Text color="inactive"> · {model}</Text>
-        {badge !== null && <Text color="warning">  ↓ {badge}</Text>}
-        {status !== undefined && <Text color={statusColor}>   {status}</Text>}
-        {pct !== null && <Text color={isHot ? 'warning' : 'inactive'}>   ctx {pct}%</Text>}
-        <Text>  </Text>
-        {current === 'ARCHITECT' && <Button key="approve" label="Approve plan" variant="primary" onPress={() => approve($)} />}
-        {canEscalate && <Button key="escalate" label="Use Opus" onPress={() => escalate($, models.escalateModel)} />}
-        <Button key="details" plain label=" ⋯" onPress={() => openDetails($)} />
+      <Box flexDirection="row" gap={2}>
+        <Box flexDirection="row" gap={1}>
+          <Text color={MODE_COLOR[current]} bold>
+            {MODE_LABEL[current]}
+          </Text>
+          <Text color="inactive">{model}</Text>
+          {badge !== null && <Text color="warning">↓ {badge}</Text>}
+        </Box>
+        {status !== undefined && <Text color={statusColor}>{status}</Text>}
+        {pct !== null && pct >= 50 && <Text color={isHot ? 'warning' : 'inactive'}>{pct}% context</Text>}
+        <Box flexGrow={1} />
+        <Box flexDirection="row" gap={1}>
+          {current === 'ARCHITECT' && <Button key="approve" label="Approve plan" variant="primary" onPress={() => approve($)} />}
+          {canEscalate && <Button key="escalate" label={`Switch to ${shortModel(models.escalateModel)}`} onPress={() => escalate($, models.escalateModel)} />}
+          <Button key="details" plain label="Details" onPress={() => openDetails($)} />
+        </Box>
       </Box>
     )
   })
@@ -370,36 +375,60 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const current = await read($, mode)
-    const list = await read($, routes)
+    const isEsc = await read($, isEscalated)
+    const list = groupRoutes(await read($, routes))
     const files = await read($, edited)
     const cache = await read($, cachePct)
     const streak = await read($, failStreak)
     const state = await read($, verify)
     const values = await Promise.all(TOGGLE_KEYS.map(key => flag($, options, key)))
+    const next = shortModel(modelFor(current, isEsc, models) ?? 'session')
+    const checks = state === 'pass' ? 'Checks are passing.' : streak > 0 ? `${streak} failed check${streak === 1 ? '' : 's'} in a row.` : 'Nothing verified yet.'
 
     return (
-      <Box flexDirection="column">
-        <Text bold>{MODE_LABEL[current]} mode</Text>
-        <Text color="inactive">
-          {state === 'pass' ? 'Verified' : state === 'fail' ? 'Check failed' : 'Not verified'} · {streak} failed in a row · cache{' '}
-          {cache ?? '-'}%
-        </Text>
-        <Text bold>Edited this prompt</Text>
-        {files.length === 0 && <Text color="inactive">Nothing yet.</Text>}
-        {files.map(file => (
-          <Text>{baseName(file)}</Text>
-        ))}
-        <Text bold>Recent model requests</Text>
-        {list.length === 0 && <Text color="inactive">None yet.</Text>}
-        {list.map(route => (
-          <Text color={isDowngrade(route.asked, route.actual) ? 'warning' : undefined}>
-            {MODE_LABEL[route.mode]}: asked {shortModel(route.asked)}, got {shortModel(route.actual)}
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="column">
+          <Text bold color={MODE_COLOR[current]}>
+            {MODE_LABEL[current]} mode
           </Text>
-        ))}
-        <Text bold>Settings</Text>
-        {TOGGLE_KEYS.map((key, i) => (
-          <Button key={`toggle-${key}`} label={`${TOGGLE_LABEL[key] ?? key}: ${values[i] ? 'ON' : 'OFF'}`} onPress={() => setToggle($, options, key)} />
-        ))}
+          <Text color="inactive">
+            Next turn runs on {next}. {checks}
+          </Text>
+        </Box>
+
+        <Box flexDirection="column">
+          <Text bold>Edited this prompt</Text>
+          {files.length === 0 && <Text color="inactive">Nothing yet.</Text>}
+          {files.map(file => (
+            <Text>{baseName(file)}</Text>
+          ))}
+        </Box>
+
+        <Box flexDirection="column">
+          <Text bold>Model requests</Text>
+          {list.length === 0 && <Text color="inactive">None yet.</Text>}
+          {list.map(({ route, count }) => (
+            <Text color={isDowngrade(route.asked, route.actual) ? 'warning' : undefined}>
+              {MODE_LABEL[route.mode]} on {shortModel(route.actual)}
+              {isDowngrade(route.asked, route.actual) ? ` (asked for ${shortModel(route.asked)})` : ''}
+              {count > 1 ? ` ×${count}` : ''}
+            </Text>
+          ))}
+          {cache !== null && <Text color="inactive">{cache}% of the last request came from cache.</Text>}
+        </Box>
+
+        <Box flexDirection="column" gap={1}>
+          <Text bold>Settings</Text>
+          {TOGGLE_KEYS.map((key, i) => (
+            <Box flexDirection="row" gap={2}>
+              <Box flexDirection="column" flexGrow={1}>
+                <Text>{TOGGLE_LABEL[key] ?? key}</Text>
+                <Text color="inactive">{TOGGLE_HELP[key]}</Text>
+              </Box>
+              <Button key={`toggle-${key}`} label={values[i] ? 'On' : 'Off'} dimColor={!values[i]} onPress={() => setToggle($, options, key)} />
+            </Box>
+          ))}
+        </Box>
       </Box>
     )
   })
