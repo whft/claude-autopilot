@@ -2,12 +2,12 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput } from 'claude-code'
 
-import { DIRECTIVE, VERIFY_PROMPT } from '../hooks/logic'
+import { APPROVE_PROMPT, DIRECTIVE, VERIFY_PROMPT } from '../hooks/logic'
 
 const PLUGIN = 'autopilot'
 
 /** The engine beneath the plugin: every call it makes is answered here. */
-function world(on: On, opts: { label?: string; ctx?: number; failBash?: () => boolean } = {}) {
+function world(on: On, opts: { label?: string; ctx?: number; failBash?: () => boolean; real?: (path: string) => string | undefined; statThrows?: boolean; answer?: string } = {}) {
   const submitted: PromptSubmitInput[] = []
   const asked: string[] = []
   let onSubmit: (text: string) => void = () => {}
@@ -39,6 +39,12 @@ function world(on: On, opts: { label?: string; ctx?: number; failBash?: () => bo
   )
   on('tool.check', () => ({ decision: 'allow' as const }))
   on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('fs.stat', (_$, e) => {
+    if (opts.statThrows) throw new Error('stat failed: EIO')
+    return { value: { kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false, realPath: opts.real?.(e.path) ?? e.path } }
+  })
+  on('ui.copy', () => ({ value: { isCopied: true as const } }))
+  on('agent.spawn', (_$, e) => ({ model: e.model ?? 'default', agentId: 'a' + e.tool_use_id }))
   on('session.usage', () => ({
     value: { startedAt: 0, context: { window: 200000, tokens: 2000 * (opts.ctx ?? 10), percent: opts.ctx ?? 10 }, rateLimits: [] },
   }))
@@ -95,7 +101,8 @@ test('a natural approval in ARCHITECT switches to BUILD, unlocks edits and route
   await say($, 'Design a plugin system for the editor')
   await say($, 'looks good, go ahead and build it')
 
-  expect(w.submitted[1]?.context).toBeUndefined()
+  expect(w.submitted[1]?.text).toBe('looks good, go ahead and build it')
+  expect(w.submitted[1]?.context?.at(-1)).toBe(DIRECTIVE.BUILD)
   expect((await write($)).deny).toBeUndefined()
   await step($)
   expect(w.asked).toEqual(['sonnet'])
@@ -259,7 +266,7 @@ test('Approve & Build unlocks edits and submits the go-ahead', async ($, on) => 
   await $.ui.press({ plugin: PLUGIN, key: 'approve' })
   await band.unmount()
 
-  expect(w.submitted.at(-1)?.text).toBe('Approved. Build it.')
+  expect(w.submitted.at(-1)?.text).toBe(APPROVE_PROMPT)
   expect((await write($)).deny).toBeUndefined()
 })
 
@@ -350,4 +357,124 @@ test('the receipt is a plain sentence and identical model requests collapse', as
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await pane.find({ type: 'Text', text: /×3/ }))?.text).toContain('Build on sonnet ×3')
   await pane.unmount()
+})
+
+const read = ($: Engine, file_path: string) => $.tool.call({ tool: 'Read', file_path })
+const put = ($: Engine, tool: 'Edit' | 'Write', file_path: string) =>
+  $.tool.call(tool === 'Edit' ? { tool, file_path, old_string: 'a', new_string: 'b' } : { tool, file_path, content: 'x' })
+
+test('the secrets fence blocks credential files in Read, Edit, Write and Bash, and allows .env.example', async ($, on) => {
+  world(on)
+  const secrets = ['.env', 'app/.env.local', 'server.key', 'cert.pem', '~/.ssh/id_rsa', 'id_ed25519', 'home/.aws/credentials', '.npmrc']
+  for (const path of secrets) {
+    expect((await read($, path)).deny, 'Read ' + path).toMatch(/Secrets fence/)
+    expect((await put($, 'Edit', path)).deny, 'Edit ' + path).toMatch(/Secrets fence/)
+    expect((await put($, 'Write', path)).deny, 'Write ' + path).toMatch(/Secrets fence/)
+    expect((await bash($, 'cat ' + path)).deny, 'Bash ' + path).toMatch(/Secrets fence/)
+  }
+  for (const path of ['.env.example', '.env.sample', '.env.template', 'src/a.ts']) {
+    expect((await read($, path)).deny, path).toBeUndefined()
+  }
+  expect((await bash($, 'git status')).deny).toBeUndefined()
+  expect((await bash($, 'npx vitest run')).deny).toBeUndefined()
+})
+
+test('the secrets fence follows a symlink to the real file', async ($, on) => {
+  world(on, { real: path => (path.endsWith('notes.txt') ? '/home/me/project/.env' : undefined) })
+  expect((await read($, 'notes.txt')).deny).toMatch(/Secrets fence/)
+  expect((await read($, 'other.txt')).deny).toBeUndefined()
+})
+
+test('the secrets fence fails closed when a check throws, and can be turned off', async ($, on) => {
+  world(on, { statThrows: true })
+  expect((await read($, 'src/a.ts')).deny).toMatch(/refused/)
+  expect((await $.tool.call({ tool: 'Bash', command: 5 as unknown as string })).deny).toMatch(/refused/)
+})
+
+test('the secrets fence off lets .env through', { options: { guardSecrets: false } }, async ($, on) => {
+  world(on)
+  expect((await read($, '.env')).deny).toBeUndefined()
+})
+
+test('every directive stays under 80 tokens and arrives only as context', async ($, on) => {
+  for (const text of Object.values(DIRECTIVE)) expect(text.length).toBeLessThanOrEqual(320)
+  const o: { label: string } = { label: 'SURGICAL' }
+  const w = world(on, o)
+  for (const label of ['SURGICAL', 'CREATIVE', 'BUILD', 'ARCHITECT'] as const) {
+    o.label = label
+    const prompt = 'Please do a thing number ' + label
+    await say($, prompt)
+    expect(w.submitted.at(-1)?.text).toBe(prompt)
+    expect(w.submitted.at(-1)?.context?.at(-1)).toBe(DIRECTIVE[label])
+  }
+})
+
+test('a screenshot-style bug report is a surgical fix, not creative inspiration', async ($, on) => {
+  const w = world(on, { label: 'CREATIVE' })
+  await say($, 'the sidebar is misaligned and the text is cut off, fix this')
+  expect(w.submitted[0]?.context?.at(-1)).toBe(DIRECTIVE.SURGICAL)
+})
+
+test('a plan that ends without a question is approved and built automatically', async ($, on) => {
+  const w = world(on, { label: 'ARCHITECT' })
+  await say($, 'Design the sync protocol for offline edits')
+  await complete($)
+  expect(w.submitted.at(-1)?.text).toBe(APPROVE_PROMPT)
+  expect((await write($)).deny).toBeUndefined()
+  await step($)
+  expect(w.asked.at(-1)).toBe('sonnet')
+})
+
+test('a plan that asks a question waits for the person', async ($, on) => {
+  const w = world(on, { label: 'ARCHITECT' })
+  await say($, 'Design the sync protocol for offline edits')
+  await $.turn.complete({ answer: 'Brief...\n\nShould sync run over WebSockets?', durationMs: 1000, isAborted: false, turnId: 't', reason: 'answer' })
+  expect(w.submitted).toHaveLength(1)
+  expect((await write($)).deny).toMatch(/Plan Write Lock/)
+})
+
+test('auto-approve off keeps the plan waiting', { options: { autoApprovePlan: false } }, async ($, on) => {
+  const w = world(on, { label: 'ARCHITECT' })
+  await say($, 'Design the sync protocol for offline edits')
+  await complete($)
+  expect(w.submitted).toHaveLength(1)
+})
+
+test('two strikes print a fresh-session handoff with the failing check and files, and a pass clears it', async ($, on) => {
+  let isFailing = true
+  world(on, { label: 'SURGICAL', failBash: () => isFailing })
+  await say($, 'Rename foo to bar in utils.ts')
+  await edit($)
+  await bash($, 'npm test')
+  expect((await complete($)).text).not.toContain('Handoff')
+  await bash($, 'npm test')
+  const text = (await complete($)).text
+  expect(text).toContain('Fresh-session handoff')
+  expect(text).toContain('Goal: Rename foo to bar in utils.ts')
+  expect(text).toContain('Failing check: npm test')
+  expect(text).toContain('a.ts')
+  expect(text).toContain('- npm test')
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ key: 'handoff' })).toBeDefined()
+  await pane.unmount()
+
+  isFailing = false
+  await bash($, 'npm test')
+  await complete($)
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await after.find({ key: 'handoff' })).toBeUndefined()
+  await after.unmount()
+})
+
+test('the subagent counter counts spawns, leaves routing alone, and warns when excessive', async ($, on) => {
+  const w = world(on, { label: 'SURGICAL' })
+  await say($, 'Rename foo to bar in utils.ts')
+  for (let i = 0; i < 6; i++) {
+    const spawned = await $.agent.spawn({ tool_use_id: 't' + i, prompt: 'p', description: 'd', subagentType: 'Explore', provider: { kind: 'engine' } as never, parentModel: 'sonnet', background: false, fork: false })
+    expect(spawned.model).toBe('sonnet')
+  }
+  await step($, 'agent-1')
+  expect(w.asked).toEqual(['default'])
+  expect((await complete($)).text).toContain('6 subagents this prompt')
 })

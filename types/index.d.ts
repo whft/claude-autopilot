@@ -8,6 +8,8 @@ export type Toggles = {
   guardDestructiveBash?: boolean
   autoVerify?: boolean
   showReceiptFooter?: boolean
+  autoApprovePlan?: boolean
+  guardSecrets?: boolean
 }
 
 declare module 'claude-code' {
@@ -25,6 +27,12 @@ declare module 'claude-code' {
       downgrade: string | null
       isInteractive: boolean
       toggles: Toggles
+      goal: string
+      failure: string
+      tried: string[]
+      touched: string[]
+      spawns: number
+      handoff: string | null
     }
   }
 }

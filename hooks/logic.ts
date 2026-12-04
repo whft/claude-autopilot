@@ -19,6 +19,10 @@ const EDIT_VERB =
   /\b(add|fix|change|update|edit|refactor|implement|create|build|write|make|remove|delete|rename|move|replace|migrate|install|generate|set up|rewrite)\b/i
 const QUESTION = /^\s*(what|why|how|when|where|which|who|is|are|does|do|can|could|should|explain|describe|tell me)\b/i
 
+const VISUAL_FIX =
+  /\b(misaligned|overflow(s|ing)?|cut off|clipped|overlap(s|ping)?|looks? (wrong|off|broken|bad)|fix (this|the) (layout|ui|spacing|alignment|bug))\b/i
+const INSPIRATION = /\b(inspired|inspiration|style of|similar to|like this one|mood ?board|reference)\b/i
+
 const PLAN_EXIT = /^\s*(never ?mind|cancel|new task|stop planning|(forget|scrap) (the|that|this) plan)\b/i
 
 /**
@@ -32,6 +36,8 @@ export function heuristicMode(text: string, current: Mode): Mode | undefined {
     return DEBUG_SIGNS.test(text) ? 'DEBUG' : 'ARCHITECT'
   }
   if (DEBUG_SIGNS.test(text)) return 'DEBUG'
+  // A screenshot of a defect is a bug to fix, not design inspiration.
+  if (text.length <= 400 && VISUAL_FIX.test(text) && !INSPIRATION.test(text)) return 'SURGICAL'
   const isShort = text.length <= 240 && !text.includes('\n')
   if (isShort && !EDIT_VERB.test(text) && (QUESTION.test(text) || text.trim().endsWith('?'))) return 'FAST_QA'
   return undefined
@@ -65,6 +71,8 @@ export const MODE_LABEL: Record<Mode, string> = {
 
 export const TOGGLE_LABEL: Record<string, string> = {
   autoMode: 'Auto-routing',
+  autoApprovePlan: 'Auto-approve plans',
+  guardSecrets: 'Secrets fence',
   planWriteLock: 'Plan lock',
   guardDestructiveBash: 'Shell guard',
   autoVerify: 'Auto-verify',
@@ -83,6 +91,8 @@ export const MODE_COLOR: Record<Mode, Color> = {
 
 export const TOGGLE_HELP: Record<string, string> = {
   autoMode: 'Pick the mode and model for each prompt',
+  autoApprovePlan: 'Start building as soon as the plan ends without a question',
+  guardSecrets: 'Refuse reads and edits of .env files, keys and credentials',
   planWriteLock: 'Block file edits until you approve a plan',
   guardDestructiveBash: 'Ask before rm -rf, force push and other irreversible commands',
   autoVerify: 'Run checks after edits that nothing has verified',
@@ -113,22 +123,68 @@ export function asMode(label: string | undefined): Mode | undefined {
   return MODES.find(m => m === label?.trim().toUpperCase())
 }
 
-/** Byte-stable directives: constant text, never interpolated. */
+/** Byte-stable directives: constant text, never interpolated, each under 80 tokens. */
 export const DIRECTIVE: Partial<Record<Mode, string>> = {
   ARCHITECT:
-    '[autopilot: ARCHITECT] Before changing any file: if anything material is ambiguous, ask up to 5 sharp questions and stop. Otherwise state WHAT, not HOW, as a 4-part brief: Goal; Constraints; Strict pass/fail evals (each able to return "no"); Non-goals. Then wait for approval. File edits stay locked until the user approves.',
+    '[autopilot: ARCHITECT] No file edits yet. Brief: Goal; Constraints; Evals (pass/fail checks that can say no, and how to run them); Non-goals. State WHAT, not HOW; keep small tools small. Settle ambiguity yourself and note assumptions; ask (max 5) only if truly blocked. A plan ending without a question is auto-approved.',
+  BUILD:
+    '[autopilot: BUILD] Follow the agreed plan and evals. Prove it with real checks before saying done. Fix causes, never data that hides a display bug. Finish with one sweep for regressions and waste.',
   SURGICAL:
-    '[autopilot: SURGICAL] Change only the requested behavior and leave unrelated working code untouched. If the code is unfamiliar, say briefly what you will touch before editing.',
+    '[autopilot: SURGICAL] Change only what was asked; leave unrelated working code alone. Explain unfamiliar code in a line first. For a UI bug screenshot, fix the defect and keep matching sibling elements consistent.',
   DEBUG:
-    '[autopilot: DEBUG] Identify the root cause before editing, fix it cleanly, then run the relevant test or repro and report the exact result.',
+    '[autopilot: DEBUG] Trace the root cause from the full error before editing. Run the failing test or repro to confirm the fix; never patch blindly.',
   CREATIVE:
-    '[autopilot: CREATIVE] Work from the intent and criteria and produce an original direction; never clone reference inputs verbatim.',
+    '[autopilot: CREATIVE] Reason from the described intent, style and constraints and make something original; never copy reference inputs. A screenshot of a bug to fix is a defect, not inspiration.',
 }
 
 export const VERIFY_PROMPT =
   '[autopilot] Files were edited but no passing test, build or typecheck ran yet. Run the relevant check now and report the exact pass/fail result; if it fails, fix the cause and run it again.'
 
-export const APPROVE_PROMPT = 'Approved. Build it.'
+/** Sent by autopilot itself, so it carries the BUILD rules a typed prompt would get as context. */
+export const APPROVE_PROMPT =
+  'Plan approved. Build it now: follow the plan and evals, prove it with real checks before saying done, fix causes not data, and finish with one sweep for regressions.'
+
+/** True when the answer ends by asking the person something, so it must wait for them. */
+export function endsWithQuestion(answer: string): boolean {
+  const tail = answer.trim().split('\n').filter(line => line.trim() !== '').at(-1) ?? ''
+  return /\?[\s)*_`"']*$/.test(tail)
+}
+
+const SECRET_EXAMPLE = /^\.env\.(example|sample|template)$/
+const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519).*|.+\.(pem|key))$/
+
+/** A path that holds credentials; .env.example and its siblings stay readable. */
+export function isSecretPath(path: string): boolean {
+  const p = path.replace(/\\/g, '/').toLowerCase()
+  const name = p.split('/').pop() ?? ''
+  if (SECRET_EXAMPLE.test(name)) return false
+  return SECRET_NAME.test(name) || /(^|\/)\.aws\/credentials$/.test(p)
+}
+
+/** The first secret file a shell command names, or undefined. Throws on non-strings so the guard fails closed. */
+export function secretInCommand(command: unknown): string | undefined {
+  if (typeof command !== 'string') throw new TypeError('shell command is not a string')
+  return command
+    .split(/[\s"'`;|&<>()=,]+/)
+    .filter(token => token !== '')
+    .find(isSecretPath)
+}
+
+export const SECRET_DENY = (what: string): string =>
+  `Secrets fence (autopilot): ${baseName(what)} holds credentials and stays out of the conversation. Ask the user for the one non-secret value you need instead, or use .env.example.`
+
+/** What a fresh session needs to pick up a bug the current thread could not fix. */
+export function handoffText(a: { goal: string; failure: string; files: readonly string[]; tried: readonly string[] }): string {
+  return [
+    'Fresh-session handoff (CLAUDE.md carries over on its own).',
+    `Goal: ${a.goal === '' ? '(not captured)' : a.goal}`,
+    `Failing check: ${a.failure === '' ? '(none recorded)' : a.failure}`,
+    `Files touched: ${a.files.length === 0 ? 'none' : a.files.map(baseName).join(', ')}`,
+    `Already tried and failed:${a.tried.length === 0 ? ' nothing recorded' : ''}`,
+    ...a.tried.map(command => `- ${command}`),
+    'Start by reproducing the failure, find the root cause, then fix it and rerun the same check.',
+  ].join('\n')
+}
 
 export type ModelOptions = {
   planModel: string

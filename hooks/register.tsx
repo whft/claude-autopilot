@@ -5,6 +5,7 @@ import type { Mode, Route, Toggles, Verify } from '../types'
 import {
   APPROVE_PROMPT,
   DIRECTIVE,
+  SECRET_DENY,
   MODES,
   MODE_COLOR,
   MODE_LABEL,
@@ -15,13 +16,17 @@ import {
   asMode,
   classifierText,
   destructiveReason,
+  endsWithQuestion,
   groupRoutes,
+  handoffText,
+  isSecretPath,
   heuristicMode,
   isDowngrade,
   isUserOrigin,
   isVerifyCommand,
   modelFor,
   receiptLine,
+  secretInCommand,
   shortModel,
 } from './logic'
 
@@ -36,13 +41,21 @@ const cachePct = atom({ plugin: 'autopilot', key: 'cachePct' } as const, null as
 const routes = atom({ plugin: 'autopilot', key: 'routes' } as const, [] as Route[])
 const downgrade = atom({ plugin: 'autopilot', key: 'downgrade' } as const, null as string | null)
 const isInteractive = atom({ plugin: 'autopilot', key: 'isInteractive' } as const, true)
+const goal = atom({ plugin: 'autopilot', key: 'goal' } as const, '')
+const failure = atom({ plugin: 'autopilot', key: 'failure' } as const, '')
+const tried = atom({ plugin: 'autopilot', key: 'tried' } as const, [] as string[])
+const touched = atom({ plugin: 'autopilot', key: 'touched' } as const, [] as string[])
+const spawns = atom({ plugin: 'autopilot', key: 'spawns' } as const, 0)
+const handoff = atom({ plugin: 'autopilot', key: 'handoff' } as const, null as string | null)
 const toggles = atom({ plugin: 'autopilot', key: 'toggles' } as const, {} as Toggles)
 
 const PANE = 'autopilot-details'
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])
 const GENERIC_AGENTS = new Set(['general-purpose', 'Explore', 'Plan'])
-const TOGGLE_KEYS = ['autoMode', 'planWriteLock', 'guardDestructiveBash', 'autoVerify', 'showReceiptFooter'] as const
+const READ_TOOLS = new Set(['Read'])
+const MAX_SUBAGENTS = 5
+const TOGGLE_KEYS = ['autoMode', 'autoApprovePlan', 'planWriteLock', 'guardDestructiveBash', 'guardSecrets', 'autoVerify', 'showReceiptFooter'] as const
 type ToggleKey = (typeof TOGGLE_KEYS)[number]
 
 const LOCK_MESSAGE =
@@ -99,6 +112,12 @@ async function resetSession($: EngineInterface) {
   await update($, cachePct, () => null)
   await update($, routes, () => [])
   await update($, downgrade, () => null)
+  await update($, goal, () => '')
+  await update($, failure, () => '')
+  await update($, tried, () => [])
+  await update($, touched, () => [])
+  await update($, spawns, () => 0)
+  await update($, handoff, () => null)
 }
 
 async function approve($: EngineInterface) {
@@ -110,6 +129,26 @@ async function approve($: EngineInterface) {
 async function escalate($: EngineInterface, model: string) {
   await update($, isEscalated, () => true)
   $.ui.toast(`Autopilot: next turns run on ${model}`)
+}
+
+/** The plan ended without a question: start building without waiting for a click. */
+async function autoApprove($: EngineInterface) {
+  await update($, mode, () => 'BUILD' as Mode)
+  await update($, autoVerifyCount, () => 0)
+  void $.prompt.submit({ text: APPROVE_PROMPT })
+}
+
+/** The secret file this call touches, symlinks resolved; throws when it cannot tell. */
+async function secretHit($: EngineInterface, tool: string, e: object): Promise<string | undefined> {
+  if (SHELL_TOOLS.has(tool)) return secretInCommand(field(e, 'command'))
+  const path = field(e, 'file_path') ?? field(e, 'notebook_path')
+  if (path === undefined) return undefined
+  if (isSecretPath(path)) return path
+  const stat = await $.fs.stat(path, { resolve: true }).catch(no => {
+    if (/ failed: ENOENT$/.test(String(no?.message))) return undefined
+    throw no
+  })
+  return stat?.realPath !== undefined && isSecretPath(stat.realPath) ? stat.realPath : undefined
 }
 
 async function openDetails($: EngineInterface) {
@@ -161,12 +200,17 @@ export const register: Register = (on, options) => {
     if (!(await flag($, options, 'autoMode'))) return next(e)
 
     await update($, autoVerifyCount, () => 0)
+    await update($, spawns, () => 0)
     await update($, edited, () => [])
     await update($, verify, () => 'none' as Verify)
 
     const current = await read($, mode)
     const chosen = heuristicMode(e.text, current) ?? (await classify($, str('classifierModel'), e.text))
     await update($, mode, () => chosen)
+    // The goal is the last real task, not an approval, an error paste or a question.
+    if (chosen !== 'FAST_QA' && chosen !== 'DEBUG' && !(current === 'ARCHITECT' && chosen === 'BUILD')) {
+      await update($, goal, () => e.text.slice(0, 300))
+    }
     // Escalation holds while checks keep failing; a pass or a new task ends it.
     if (chosen !== 'DEBUG' && (await read($, failStreak)) < num('maxRetryWarning')) {
       await update($, isEscalated, () => false)
@@ -202,15 +246,21 @@ export const register: Register = (on, options) => {
   })
 
   // Keep generic subagents off the plan model unless the call named one.
-  on('agent.spawn', ($, e, next) =>
-    options.routeSubagents === true && e.model === undefined && GENERIC_AGENTS.has(e.subagentType)
+  on('agent.spawn', async ($, e, next) => {
+    await update($, spawns, n => n + 1)
+    return options.routeSubagents === true && e.model === undefined && GENERIC_AGENTS.has(e.subagentType)
       ? next({ ...e, model: str('subagentModel') })
-      : next(e),
-  )
+      : next(e)
+  })
 
   // Plan Write Lock, edit tracking and verification tracking.
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
+
+    if ((READ_TOOLS.has(tool) || WRITE_TOOLS.has(tool) || SHELL_TOOLS.has(tool)) && (await flag($, options, 'guardSecrets'))) {
+      const hit = await secretHit($, tool, e)
+      if (hit !== undefined) return { deny: SECRET_DENY(hit) }
+    }
 
     if (WRITE_TOOLS.has(tool)) {
       const isLocked =
@@ -221,6 +271,7 @@ export const register: Register = (on, options) => {
       const path = field(e, 'file_path') ?? field(e, 'notebook_path')
       if (ran.deny === undefined && ran.isError !== true && path !== undefined) {
         await update($, edited, list => (list.includes(path) ? list : [...list, path]))
+        await update($, touched, list => (list.includes(path) ? list : [...list, path].slice(-20)))
         await update($, verify, () => 'none' as Verify)
       }
       return ran
@@ -233,13 +284,20 @@ export const register: Register = (on, options) => {
         const hasPassed = ran.isError !== true
         await update($, verify, () => (hasPassed ? 'pass' : 'fail') as Verify)
         if (hasPassed) await update($, isEscalated, () => false)
+        else {
+          const output = field(ran, 'text') ?? field(ran, 'result') ?? ''
+          await update($, failure, () => `${command.slice(0, 120)}: ${output.replace(/\s+/g, ' ').slice(0, 300)}`)
+          await update($, tried, list => [...list.filter(c => c !== command), command].slice(-5))
+        }
       }
       return ran
     }
 
     return next(e)
   }).catch(($, e, next) =>
-    next.called || !WRITE_TOOLS.has(String(e.tool)) ? next(e) : { deny: 'autopilot: its write guard failed.' },
+    next.called || !(READ_TOOLS.has(String(e.tool)) || WRITE_TOOLS.has(String(e.tool)) || SHELL_TOOLS.has(String(e.tool)))
+      ? next(e)
+      : { deny: 'autopilot: its safety guard failed, so the call is refused.' },
   )
 
   // Destructive shell gate: a person confirms; any failure refuses.
@@ -267,6 +325,10 @@ export const register: Register = (on, options) => {
     const streak = state === 'fail' ? (await read($, failStreak)) + 1 : state === 'pass' ? 0 : await read($, failStreak)
     await update($, failStreak, () => streak)
     if (state === 'fail') await update($, verify, () => 'none' as Verify)
+    if (state === 'pass') {
+      await update($, handoff, () => null)
+      await update($, tried, () => [])
+    }
 
     let pct: number | null = null
     try {
@@ -293,6 +355,17 @@ export const register: Register = (on, options) => {
       lines.push(`⚠ Context is ${pct}% full. Run /compact or start a fresh session.`)
     }
     if (streak >= num('maxRetryWarning')) {
+      if ((await read($, handoff)) === null) {
+        const text = handoffText({
+          goal: await read($, goal),
+          failure: await read($, failure),
+          files: await read($, touched),
+          tried: await read($, tried),
+        })
+        await update($, handoff, () => text)
+        void $.ui.copy({ text }).catch(() => undefined)
+        lines.push(`Handoff for a fresh session, copied to your clipboard:\n${text}`)
+      }
       if (await read($, isEscalated)) {
         lines.push(`⚠ ${streak} failed checks in a row, even on ${models.escalateModel}: start a fresh session (CLAUDE.md carries over) or narrow the repro.`)
       } else {
@@ -301,6 +374,9 @@ export const register: Register = (on, options) => {
         lines.push(`⚠ ${streak} failed checks in a row: switched to ${models.escalateModel}. If it keeps failing, start a fresh session (CLAUDE.md carries over).`)
       }
     }
+
+    const agents = await read($, spawns)
+    if (agents > MAX_SUBAGENTS) lines.push(`⚠ ${agents} subagents this prompt. They draw on your usage window.`)
 
     const count = await read($, autoVerifyCount)
     const max = num('maxAutoVerifyLoops')
@@ -315,6 +391,19 @@ export const register: Register = (on, options) => {
       await update($, autoVerifyCount, () => count + 1)
       void $.prompt.submit({ text: VERIFY_PROMPT })
       lines.push(`↻ Running checks (auto-verify ${count + 1} of ${max}).`)
+    }
+
+    const isPlanReady =
+      current === 'ARCHITECT' &&
+      e.reason === 'answer' &&
+      e.answer.trim() !== '' &&
+      !endsWithQuestion(e.answer) &&
+      (await flag($, options, 'autoMode')) &&
+      (await flag($, options, 'autoApprovePlan')) &&
+      (await read($, isInteractive))
+    if (isPlanReady) {
+      await autoApprove($)
+      lines.push('▶ Plan ready. Building now.')
     }
 
     return lines.length === 0 ? result : { ...result, text: lines.join('\n') }
@@ -382,6 +471,8 @@ export const register: Register = (on, options) => {
     const streak = await read($, failStreak)
     const state = await read($, verify)
     const values = await Promise.all(TOGGLE_KEYS.map(key => flag($, options, key)))
+    const agents = await read($, spawns)
+    const pack = await read($, handoff)
     const next = shortModel(modelFor(current, isEsc, models) ?? 'session')
     const checks = state === 'pass' ? 'Checks are passing.' : streak > 0 ? `${streak} failed check${streak === 1 ? '' : 's'} in a row.` : 'Nothing verified yet.'
 
@@ -415,7 +506,20 @@ export const register: Register = (on, options) => {
             </Text>
           ))}
           {cache !== null && <Text color="inactive">{cache}% of the last request came from cache.</Text>}
+          <Text color={agents > MAX_SUBAGENTS ? 'warning' : 'inactive'}>
+            {agents} subagent{agents === 1 ? '' : 's'} this prompt{agents > MAX_SUBAGENTS ? ': they draw on your usage window' : ''}.
+          </Text>
         </Box>
+
+        {pack !== null && (
+          <Box flexDirection="column">
+            <Text bold>Fresh-session handoff</Text>
+            <Text color="inactive">{pack}</Text>
+            <Box flexDirection="row">
+              <Button key="handoff" label="Copy handoff" onPress={() => $.ui.copy({ text: pack, surface: e.surface })} />
+            </Box>
+          </Box>
+        )}
 
         <Box flexDirection="column" gap={1}>
           <Text bold>Settings</Text>
