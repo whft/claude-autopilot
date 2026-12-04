@@ -3,12 +3,12 @@
 A Claude Code mod that runs your workflow from plain-English prompts, with no slash commands.
 
 - **Router**: classifies each prompt as `FAST_QA`, `SURGICAL`, `ARCHITECT`, `BUILD`, `DEBUG` or `CREATIVE` (local heuristics first, then a Haiku classifier for ambiguous prompts). Your typed text is never rewritten: a short mode directive rides as a separate context block.
-- **Model routing**: ARCHITECT → `planModel` (opus); BUILD/SURGICAL/DEBUG → `buildModel` (sonnet); FAST_QA → `qaModel`; `[Escalate Opus]` → `escalateModel`. Generic subagents that name no model go to `subagentModel`. Silent downgrades show a ↓ badge.
-- **Plan Write Lock**: in ARCHITECT, Write/Edit/MultiEdit/NotebookEdit are refused until you approve ("looks good", "build it", or `[Approve & Build]`).
+- **Model routing**: ARCHITECT → `planModel` (opus); BUILD/SURGICAL/DEBUG → `buildModel` (sonnet); FAST_QA → `qaModel`; after `maxRetryWarning` failed checks in a row it switches to `escalateModel` by itself. Generic subagents that name no model go to `subagentModel`. Silent downgrades show a ↓ badge.
+- **Plan Write Lock**: in ARCHITECT, Write/Edit/MultiEdit/NotebookEdit are refused until you approve ("looks good", "build it", or the `Approve plan` button).
 - **Destructive shell gate**: `rm -rf`, force push, `reset --hard`, `git clean -f`, `DROP TABLE` and deletes outside the project ask you first; if the check itself fails, the command is refused.
 - **Auto-verify**: after unverified edits in BUILD/DEBUG, it queues at most `maxAutoVerifyLoops` follow-ups that run the checks.
-- **Warnings**: context above `compactWarnPct`, and `maxRetryWarning` failed turns in a row.
-- **UI**: a one-row band above the prompt, a Details pane, and a one-line receipt under each answer.
+- **Warnings**: context above `compactWarnPct`, and a fresh-session hint if failures continue even on the escalation model.
+- **UI**: one quiet line above the prompt (`◆ Build · sonnet   ✓ verified   ctx 42%`) with buttons only when there is something to do, a Details pane behind `⋯`, and a one-line receipt only on turns that edited files or ran a check. Plan mode holds until you approve, paste an error, or say "never mind" / "new task".
 - `/pilot` opens Details; `/pilot pause` and `/pilot resume` toggle routing.
 - Bundled on-demand skills: `prune-setup`, `maintenance-routines`.
 

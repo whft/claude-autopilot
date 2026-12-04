@@ -17,9 +17,18 @@ const EDIT_VERB =
   /\b(add|fix|change|update|edit|refactor|implement|create|build|write|make|remove|delete|rename|move|replace|migrate|install|generate|set up|rewrite)\b/i
 const QUESTION = /^\s*(what|why|how|when|where|which|who|is|are|does|do|can|could|should|explain|describe|tell me)\b/i
 
-/** Stage 1: zero-latency heuristics; undefined means ask the classifier. */
+const PLAN_EXIT = /^\s*(never ?mind|cancel|new task|stop planning|(forget|scrap) (the|that|this) plan)\b/i
+
+/**
+ * Stage 1: zero-latency heuristics; undefined means ask the classifier.
+ * Plan mode holds (answers to its questions are not new tasks) until the person
+ * approves, pastes an error, or says to drop the plan.
+ */
 export function heuristicMode(text: string, current: Mode): Mode | undefined {
-  if (current === 'ARCHITECT' && isApproval(text)) return 'BUILD'
+  if (current === 'ARCHITECT' && !PLAN_EXIT.test(text)) {
+    if (isApproval(text)) return 'BUILD'
+    return DEBUG_SIGNS.test(text) ? 'DEBUG' : 'ARCHITECT'
+  }
   if (DEBUG_SIGNS.test(text)) return 'DEBUG'
   const isShort = text.length <= 240 && !text.includes('\n')
   if (isShort && !EDIT_VERB.test(text) && (QUESTION.test(text) || text.trim().endsWith('?'))) return 'FAST_QA'
@@ -41,6 +50,26 @@ export function classifierText(text: string): string {
     text.slice(0, 2000),
   ].join('\n')
 }
+
+/** What the UI calls each mode. */
+export const MODE_LABEL: Record<Mode, string> = {
+  FAST_QA: 'Ask',
+  SURGICAL: 'Edit',
+  ARCHITECT: 'Plan',
+  BUILD: 'Build',
+  DEBUG: 'Debug',
+  CREATIVE: 'Write',
+}
+
+export const TOGGLE_LABEL: Record<string, string> = {
+  autoMode: 'Auto-routing',
+  planWriteLock: 'Plan lock',
+  guardDestructiveBash: 'Shell guard',
+  autoVerify: 'Auto-verify',
+  showReceiptFooter: 'Receipt',
+}
+
+export const baseName = (path: string): string => path.split(/[\\/]/).pop() ?? path
 
 export function asMode(label: string | undefined): Mode | undefined {
   return MODES.find(m => m === label?.trim().toUpperCase())

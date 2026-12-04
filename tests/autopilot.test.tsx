@@ -167,23 +167,30 @@ test('a passing check stops auto-verify', async ($, on) => {
   await bash($, 'npm test')
   const result = await complete($)
   expect(result.text).not.toContain('auto-verify')
-  expect(result.text).toContain('verify ✓')
+  expect(result.text).toContain('✓ verified')
   expect(w.submitted).toHaveLength(1)
 })
 
 test('two failed turns in a row warn, and a pass resets the streak', async ($, on) => {
   let isFailing = true
-  world(on, { failBash: () => isFailing })
+  const w = world(on, { failBash: () => isFailing })
   await say($, 'TypeError: Cannot read properties of undefined (reading "id")')
 
   await bash($, 'npm test')
-  expect((await complete($)).text).not.toContain('failed fix attempts')
+  expect((await complete($)).text).not.toContain('failed checks')
   await bash($, 'npm test')
-  expect((await complete($)).text).toContain('2 failed fix attempts in a row')
+  expect((await complete($)).text).toContain('2 failed checks in a row: switched to opus')
+  // No button press: the next request is already on the escalation model.
+  await step($)
+  expect(w.asked).toEqual(['opus'])
 
   isFailing = false
   await bash($, 'npm test')
-  expect((await complete($)).text).not.toContain('failed fix attempts')
+  const text = (await complete($)).text
+  expect(text).not.toContain('failed checks')
+  expect(text).toContain('✓ verified')
+  await step($)
+  expect(w.asked.at(-1)).toBe('sonnet')
 })
 
 test('context above compactWarnPct warns', async ($, on) => {
@@ -232,14 +239,14 @@ test('the band and the Details pane draw on terminal and desktop', async ($, on)
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const band = await $.ui.mount({ ...BAND, surface })
-    expect((await band.find({ type: 'Text', text: /AUTO/ }))?.text).toContain('⚡ AUTO')
-    expect((await band.find({ type: 'Text', text: /ARCHITECT/ }))?.text).toContain('ARCHITECT · opus')
+    expect((await band.find({ type: 'Text', text: /◆/ }))?.text).toContain('◆ Plan')
+    expect((await band.find({ type: 'Text', text: /opus/ }))?.text).toContain('· opus')
     expect(await band.find({ key: 'approve' })).toBeDefined()
     expect(await band.find({ key: 'details' })).toBeDefined()
     await band.unmount()
 
     const pane = await $.ui.mount({ ...PANE, surface })
-    expect((await pane.find({ type: 'Text', text: /Mode:/ }))?.text).toBe('Mode: ARCHITECT')
+    expect((await pane.find({ type: 'Text', text: /mode/ }))?.text).toBe('Plan mode')
     expect(await pane.find({ key: 'toggle-planWriteLock' })).toBeDefined()
     await pane.unmount()
   }
@@ -259,6 +266,71 @@ test('Approve & Build unlocks edits and submits the go-ahead', async ($, on) => 
 test('the band stays out of a surface without one', async ($, on) => {
   world(on)
   const band = await $.ui.mount({ ...BAND, surface: 'mobile' })
-  expect(await band.find({ type: 'Text', text: /AUTO/ })).toBeUndefined()
+  expect(await band.find({ type: 'Text', text: /◆/ })).toBeUndefined()
+  await band.unmount()
+})
+
+test('Q&A leaves no receipt and the band offers nothing but Details', async ($, on) => {
+  world(on)
+  await say($, 'What is a closure?')
+  expect((await complete($)).text).toBe('done')
+
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await band.find({ key: 'details' })).toBeDefined()
+  for (const key of ['approve', 'escalate', 'resume']) expect(await band.find({ key })).toBeUndefined()
+  await band.unmount()
+})
+
+test('the band shows the model the next turn will use, not the last one', async ($, on) => {
+  world(on, { label: 'ARCHITECT' })
+  await say($, 'Design the sync protocol for offline edits')
+  await step($) // an opus request is now the last route
+  await say($, 'looks good, go ahead and build it')
+
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /◆/ }))?.text).toContain('◆ Build')
+  expect((await band.find({ type: 'Text', text: /sonnet/ }))?.text).toContain('· sonnet')
+  expect(await band.find({ key: 'approve' })).toBeUndefined()
+  await band.unmount()
+})
+
+test('plan mode holds for a question, leaves for an error or a plain "new task"', async ($, on) => {
+  const o = { label: 'ARCHITECT' }
+  const w = world(on, o)
+  await say($, 'Design the sync protocol for offline edits')
+
+  await say($, 'What does useMemo do?')
+  expect((await write($)).deny).toMatch(/Plan Write Lock/)
+  await step($)
+  expect(w.asked.at(-1)).toBe('opus')
+
+  o.label = 'SURGICAL'
+  await say($, 'never mind, new task: rename foo to bar')
+  expect((await write($)).deny).toBeUndefined()
+
+  o.label = 'ARCHITECT'
+  await say($, 'Design the sync protocol again')
+  expect((await write($)).deny).toMatch(/Plan Write Lock/)
+  await say($, 'TypeError: Cannot read properties of undefined (reading "id")')
+  expect((await write($)).deny).toBeUndefined()
+})
+
+test('the Details pane shows plain labels and file names, no keys or paths', async ($, on) => {
+  world(on, { label: 'BUILD' })
+  await say($, 'Implement the parser from the agreed plan')
+  await edit($)
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /a.ts/ }))?.text).toBe('a.ts')
+  expect((await pane.find({ key: 'toggle-planWriteLock' }))?.text).toBe('Plan lock: ON')
+  expect(await pane.findAll({ text: /C:|planWriteLock|autoMode/ })).toHaveLength(0)
+  await pane.unmount()
+})
+
+test('a paused band offers Resume', { options: { autoMode: false } }, async ($, on) => {
+  world(on)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /paused/ }))?.text).toContain('Autopilot paused')
+  expect(await band.find({ key: 'resume' })).toBeDefined()
   await band.unmount()
 })
